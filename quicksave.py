@@ -433,10 +433,25 @@ def _parse_snss(path):
             out.append(row)
     return out
 
-def _snss_windows(root):
-    """Windows of tabs from the newest Session_ file of each active profile.
-    A profile counts as active when its session file was written within the
-    last hour. The most recent file overall is always included."""
+def _browser_started(pids):
+    """Earliest start time (epoch) of the given pids, or None if unknown.
+    Linux only: a /proc/<pid> entry is created when the process starts."""
+    if not IS_LIN:
+        return None
+    times = []
+    for pid in pids:
+        try:
+            times.append(os.stat(f'/proc/{pid}').st_mtime)
+        except OSError:
+            continue
+    return min(times) if times else None
+
+def _snss_windows(root, started=None):
+    """Windows of tabs from the newest Session_ file of each open profile.
+    Each tab is tagged with its profile directory name (e.g. 'Default').
+    A profile counts as open when its session file was written since the
+    browser started. When the start time is unknown, it counts as open when
+    written within the last hour, and the newest file overall is included."""
     import glob
     pats = [os.path.join(root, '*', 'Sessions', 'Session_*'),
             os.path.join(root, 'Sessions', 'Session_*')]
@@ -449,12 +464,17 @@ def _snss_windows(root):
                 per_profile[prof] = f
     if not per_profile:
         return []
-    now = time.time()
-    newest = max(per_profile.values(), key=os.path.getmtime)
+    cutoff = started if started is not None else time.time() - 3600
+    # With a known start time, a file older than it is from a previous run.
+    newest = (None if started is not None
+              else max(per_profile.values(), key=os.path.getmtime))
     out = []
-    for f in per_profile.values():
-        if f == newest or now - os.path.getmtime(f) < 3600:
-            out += _parse_snss(f)
+    for prof, f in per_profile.items():
+        if f != newest and os.path.getmtime(f) < cutoff:
+            continue
+        name = None if prof == root else os.path.basename(prof)
+        for w in _parse_snss(f):
+            out.append([dict(t, profile=name) for t in w])
     return out
 
 def _devtools_windows(root):
@@ -475,27 +495,83 @@ def _devtools_windows(root):
             if d.get('type') == 'page' and d.get('url', '').startswith(('http', 'file'))]
     return [tabs] if tabs else []
 
+# Exact process names of each browser's own processes (without .exe). Matching
+# exactly matters: helpers like chrome_crashpad outlive the browser, and
+# treating them as "running" would mark every saved tab as already open.
 _BROWSER_TOKENS = {'Chrome': ('chrome',), 'Edge': ('msedge', 'microsoft-edge'),
-                   'Brave': ('brave',), 'Chromium': ('chromium',)}
+                   'Brave': ('brave', 'brave-browser'),
+                   'Chromium': ('chromium', 'chromium-browse', 'chromium-browser')}
 
 def capture_chromium():
     """Chrome/Edge/Brave/Chromium tabs on Windows and Linux. Skips browsers
     with no running process. DevTools first for accuracy, session files
-    otherwise."""
-    if IS_WIN:
-        names = {p['name'].lower() for p in _win_proc_list()}
-    else:
-        names = {comm.rsplit('/', 1)[-1].lower() for _pp, comm in _proc_table().values()}
+    otherwise. Each tab carries 'browser' and, from session files, 'profile'."""
+    procs = _proc_table()
+    names = {}
+    for pid, (_pp, comm) in procs.items():
+        n = comm.rsplit('/', 1)[-1].rsplit('\\', 1)[-1].lower()
+        names[pid] = n[:-4] if n.endswith('.exe') else n
     wins = []
     for name, root in _chromium_roots():
         toks = _BROWSER_TOKENS.get(name, ())
-        if not any(any(t in n for t in toks) for n in names):
+        pids = [pid for pid, n in names.items() if n in toks]
+        if not pids:
             continue
         got = _devtools_windows(root)
         if not got:
-            got = _snss_windows(root)
-        wins += got
+            got = _snss_windows(root, _browser_started(pids))
+        wins += [[dict(t, browser=name) for t in w] for w in got]
     return wins
+
+# Executables per Chromium browser, for opening a window in a given profile.
+_BROWSER_EXES = {
+    'Chrome': ['google-chrome', 'google-chrome-stable', 'chrome.exe'],
+    'Edge': ['microsoft-edge', 'microsoft-edge-stable', 'msedge.exe'],
+    'Brave': ['brave-browser', 'brave', 'brave.exe'],
+    'Chromium': ['chromium', 'chromium-browser', 'chrome.exe'],
+}
+_WIN_EXE_DIRS = {
+    'Chrome': [('PROGRAMFILES', 'Google/Chrome/Application'),
+               ('PROGRAMFILES(X86)', 'Google/Chrome/Application'),
+               ('LOCALAPPDATA', 'Google/Chrome/Application')],
+    'Edge': [('PROGRAMFILES(X86)', 'Microsoft/Edge/Application'),
+             ('PROGRAMFILES', 'Microsoft/Edge/Application')],
+    'Brave': [('PROGRAMFILES', 'BraveSoftware/Brave-Browser/Application'),
+              ('LOCALAPPDATA', 'BraveSoftware/Brave-Browser/Application')],
+    'Chromium': [('LOCALAPPDATA', 'Chromium/Application')],
+}
+
+def _chromium_exe(browser):
+    """Path to the executable of a Chromium browser, or None."""
+    for exe in _BROWSER_EXES.get(browser, []):
+        p = shutil.which(exe)
+        if p:
+            return p
+    if IS_WIN:
+        exe = _BROWSER_EXES.get(browser, [''])[-1]
+        for env, sub in _WIN_EXE_DIRS.get(browser, []):
+            p = os.path.join(os.environ.get(env, ''), *sub.split('/'), exe)
+            if os.path.isfile(p):
+                return p
+    return None
+
+def _open_chromium_window(browser, profile, urls):
+    """Open urls as one new window of `browser` in `profile`. False on failure."""
+    exe = _chromium_exe(browser or 'Chrome')
+    if not exe:
+        return False
+    argv = [exe]
+    if profile:
+        argv.append(f'--profile-directory={profile}')
+    try:
+        subprocess.Popen(argv + ['--new-window'] + urls,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        return False
+    # A second launch while the browser is still starting can be lost; give
+    # the first one time to come up before the next window is requested.
+    time.sleep(2)
+    return True
 
 def _lz4_block_decompress(src):
     """Minimal LZ4 block decoder (pure Python). Enough for Firefox sessions."""
@@ -812,18 +888,24 @@ def restore_browser(app, wins):
         now_open = capture_chromium()
     else:
         now_open = []
-    current = set()
+    current, current_by_prof = set(), set()
     for w in now_open:
         for t in w:
             current.add(t.get('url'))
+            current_by_prof.add((t.get('browser'), t.get('profile'), t.get('url')))
     opened = skipped = 0
     for w in wins:
         urls, have = [], 0
+        browser = w[0].get('browser') if w else None
+        profile = w[0].get('profile') if w else None
         for t in w:
             u = t.get('url', '')
             if not u.startswith(('http', 'file')):
                 continue
-            if u in current:
+            # Saves with a profile only count a tab as open in that profile.
+            is_open = ((browser, profile, u) in current_by_prof if profile
+                       else u in current)
+            if is_open:
                 have += 1
             else:
                 urls.append(u)
@@ -841,7 +923,7 @@ def restore_browser(app, wins):
             for u in urls[1:]:
                 lines.append(f'tell front window to set t to make new tab with properties {{URL:"{esc(u)}"}}')
             osa('tell application "Safari"\nactivate\n' + '\n'.join(lines) + '\nend tell', timeout=60)
-        else:
+        elif not (browser and _open_chromium_window(browser, profile, urls)):
             for u in urls:
                 webbrowser.open(u)
         opened += len(urls)
