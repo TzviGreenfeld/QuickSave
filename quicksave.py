@@ -19,7 +19,7 @@ and through their session files otherwise. Firefox is read from its session
 file on every platform. Windows backends read process state through
 PowerShell and the Win32 API and want testing on a real Windows machine.
 """
-import json, os, re, subprocess, sys, datetime, time, shutil, tempfile, webbrowser
+import collections, json, os, re, subprocess, sys, datetime, time, shutil, tempfile, webbrowser
 from urllib.parse import unquote
 
 IS_MAC = sys.platform == 'darwin'
@@ -767,75 +767,106 @@ def _agent_pids(table):
 
 _WIN_SHELLS = ('cmd.exe', 'powershell.exe', 'pwsh.exe', 'bash.exe', 'nu.exe')
 
-def _shell_cwds():
-    """cwds of interactive shells, excluding scratch dirs and shells that are
-    descendants of an AI agent."""
-    if IS_WIN:
-        table = _proc_table()
-        agents = set(_agent_pids(table))
-        cwds, seen = [], set()
-        for p in _win_proc_list():
-            if p['name'].lower() not in _WIN_SHELLS:
-                continue
-            if any(pp in agents for pp, _ in _ancestors(p['pid'], table)):
-                continue
-            c = _win_cwd(p['pid'])
-            if not c:
-                continue
-            c = os.path.normpath(c)
-            low = c.lower()
-            if low in seen or low.endswith('\\system32') or '\\temp' in low or '\\windows' in low:
-                continue
-            seen.add(low); cwds.append(c)
-        return cwds
+_SHELLS = ('zsh', 'bash', 'fish', 'sh', 'dash', 'nu', 'xonsh')
+
+def _skip_cwd(c):
+    return (not c or c == '/'
+            or c.startswith(('/tmp', '/private/tmp', '/private/var')))
+
+def _win_terminal_cwds():
+    """Windows has no ttys: one entry per shell process that is neither under
+    an AI agent nor inside VS Code."""
     table = _proc_table()
     agents = set(_agent_pids(table))
+    cwds = []
+    for p in _win_proc_list():
+        if p['name'].lower() not in _WIN_SHELLS:
+            continue
+        if any(pp in agents for pp, _ in _ancestors(p['pid'], table)):
+            continue
+        if _host_of(p['pid'], table) == 'vscode':
+            continue
+        c = _win_cwd(p['pid'])
+        if not c:
+            continue
+        c = os.path.normpath(c)
+        low = c.lower()
+        if low.endswith('\\system32') or '\\temp' in low or '\\windows' in low:
+            continue
+        cwds.append(c)
+    return cwds
+
+def _shell_cwds():
+    """One cwd per open standalone terminal (duplicates kept: two tabs in the
+    same directory give two entries).
+
+    Shells are grouped by their tty, since one tty is one terminal tab/window.
+    Within a tty the innermost shell wins, so wrappers such as the Ghostty
+    snap's `/bin/sh -c zsh` (which sits in $HOME forever) and nested shells
+    don't add entries. Skipped entirely: ttys running an AI agent (restored
+    separately as an AI session) and VS Code integrated terminals (VS Code
+    restores those itself with the workspace)."""
+    if IS_WIN:
+        return _win_terminal_cwds()
+    table = _proc_table()
+    agents = _agent_pids(table)
     try:
         out = subprocess.run(['ps', '-ax', '-o', 'pid=,tty=,comm='],
                              capture_output=True, text=True, timeout=10).stdout
     except Exception:
         return []
-    pids = []
+    by_tty, agent_ttys = {}, set()
     for line in out.splitlines():
         bits = line.split(None, 2)
         if len(bits) != 3:
             continue
         pid, tty, comm = bits
-        if not (tty.startswith('ttys') or tty.startswith('pts')):
+        if not tty.startswith(('ttys', 'pts')):
             continue
-        base = comm.rsplit('/', 1)[-1].lstrip('-')
-        if base not in ('zsh', 'bash', 'fish', 'sh'):
+        if pid in agents:
+            agent_ttys.add(tty)
             continue
-        if any(p in agents for p, _ in _ancestors(pid, table)):
+        if comm.rsplit('/', 1)[-1].lstrip('-') in _SHELLS:
+            by_tty.setdefault(tty, []).append(pid)
+    pids = []
+    for tty, shells in by_tty.items():
+        if tty in agent_ttys:
             continue
-        pids.append(pid)
+        inner = max(shells, key=lambda p: len(_ancestors(p, table)))
+        if _host_of(inner, table) == 'vscode':
+            continue
+        pids.append((tty, inner))
+    pids.sort(key=lambda tp: (len(tp[0]), tp[0]))   # pts/2 before pts/10
     if not pids:
         return []
-    cwds, seen = [], set()
     if IS_LIN:
-        raw = [_cwd_of(p) for p in pids]
+        raw = [_cwd_of(p) for _, p in pids]
     else:
-        raw = []
-        try:
-            l = subprocess.run(['lsof', '-a', '-p', ','.join(pids), '-d', 'cwd', '-Fn'],
-                               capture_output=True, text=True, timeout=15).stdout
-            raw = [ln[1:] for ln in l.splitlines() if ln.startswith('n')]
-        except Exception:
-            pass
-    for c in raw:
-        if not c or c == '/' or c in seen:
-            continue
-        if c.startswith(('/tmp', '/private/tmp', '/private/var')):
-            continue
-        seen.add(c); cwds.append(c)
-    return cwds
+        raw = _mac_cwds([p for _, p in pids])
+    return [c for c in raw if not _skip_cwd(c)]
+
+def _mac_cwds(pids):
+    """cwd of each pid (same order), via a single lsof call."""
+    try:
+        l = subprocess.run(['lsof', '-a', '-p', ','.join(pids), '-d', 'cwd', '-Fpn'],
+                           capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return []
+    got, cur = {}, None
+    for ln in l.splitlines():
+        if ln.startswith('p'):
+            cur = ln[1:]
+        elif ln.startswith('n') and cur:
+            got[cur] = ln[1:]
+    return [got.get(p) for p in pids]
 
 def capture_terminals():
     cwds = _shell_cwds()
     if not cwds:
         return None
     app = 'iTerm2' if (IS_MAC and app_running('iTerm2')) else 'Terminal'
-    return {'app': app, 'cwds': cwds}
+    # v2: one entry per terminal; agent and VS Code terminals not included
+    return {'app': app, 'cwds': cwds, 'v': 2}
 
 def capture_vscode():
     try:
@@ -958,7 +989,7 @@ def do_save(intent=None, project='', note=''):
     nag = len(state['agents'])
     print(f'✅ Saved {slug}' + (f'  [{project}]' if project else ''))
     print(f'   {intent}')
-    print(f'   Browser {ntabs} tabs · Terminal {nterm} dirs · VS Code {len(state["vscode"])} workspaces · AI sessions {nag}')
+    print(f'   Browser {ntabs} tabs · Terminals {nterm} · VS Code {len(state["vscode"])} workspaces · AI sessions {nag}')
     if not IS_MAC and ntabs == 0:
         print('   (Tip: on this platform, Chrome/Edge/Brave/Firefox tabs are read from their session files)')
     notify('Quicksave', intent[:40])
@@ -1038,12 +1069,21 @@ def restore_firefox(wins):
     return opened, skipped
 
 def restore_terminals(term, exclude=None, group=None):
-    """Reopen dirs no live shell is in. Returns (opened_dirs, skipped)."""
+    """Reopen saved terminals not already open. Returns (opened_dirs, skipped)."""
     if not term or not term.get('cwds'):
         return [], 0
-    live = set(_shell_cwds()) | (exclude or set())
-    want = [c for c in term['cwds'] if c not in live and os.path.isdir(c)]
-    cwds, extra = want[:5], max(0, len(want) - 5)
+    # Count-based: three saved terminals in a dir with one already open
+    # there reopen two. v1 saves held agent-hosting terminals too, so for
+    # those also skip dirs an AI session was just resumed in.
+    live = collections.Counter(_shell_cwds())
+    old_fmt = term.get('v', 1) < 2
+    want = []
+    for c in term['cwds']:
+        if live[c] > 0:
+            live[c] -= 1
+        elif not (old_fmt and c in (exclude or set())) and os.path.isdir(c):
+            want.append(c)
+    cwds, extra = want[:10], max(0, len(want) - 10)
     if not cwds:
         return [], len(term['cwds'])
     if IS_MAC and term['app'] == 'iTerm2':
@@ -1547,7 +1587,7 @@ async function doLoad(s,el){
 function showResult(sm){
   const v=document.createElement('div'); v.className='veil';
   let items='<li>Reopened <b>'+sm.tabs_opened+'</b> tabs — <b>'+sm.tabs_already+'</b> already open</li>'+
-    '<li><b>'+sm.terms_opened.length+'</b> terminal directories'+(sm.terms_skipped?' ('+sm.terms_skipped+' already in use)':'')+'</li>'+
+    '<li><b>'+sm.terms_opened.length+'</b> terminals'+(sm.terms_skipped?' ('+sm.terms_skipped+' already open)':'')+'</li>'+
     '<li><b>'+sm.code+'</b> VS Code workspaces</li>';
   (sm.agents||[]).forEach(a=>{items+='<li>'+escH(a.name)+' — '+(AGENT_TEXT[a.how]||a.how)+'</li>';});
   v.innerHTML='<div class="modal"><h2>Restored</h2>'+
