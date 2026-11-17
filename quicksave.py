@@ -1097,6 +1097,52 @@ def all_saves():
                 pass
     return out
 
+_BROWSER_KINDS = ('chrome', 'safari', 'firefox')
+_LIST_KINDS = ('vscode', 'agents')
+
+def remove_items(slug, items):
+    """Drop items from a saved state.json. Each item is {kind, w, t} for a
+    browser tab (window, tab index), or {kind, i} for a terminal dir, VS Code
+    workspace or AI session. Returns the number removed, or None if no save."""
+    p = os.path.join(VAULT, slug, 'state.json')
+    if not os.path.isfile(p):
+        return None
+    st = json.load(open(p))
+    drop = {}
+    for it in items or []:
+        k = it.get('kind')
+        if k in _BROWSER_KINDS:
+            drop.setdefault(k, set()).add((int(it.get('w', -1)), int(it.get('t', -1))))
+        elif k == 'terminals' or k in _LIST_KINDS:
+            drop.setdefault(k, set()).add(int(it.get('i', -1)))
+    n = 0
+    for k in _BROWSER_KINDS:
+        if k not in drop:
+            continue
+        wins = []
+        for wi, w in enumerate(st.get(k) or []):
+            keep = [t for ti, t in enumerate(w) if (wi, ti) not in drop[k]]
+            n += len(w) - len(keep)
+            if keep:
+                wins.append(keep)
+        st[k] = wins
+    for k in _LIST_KINDS:
+        if k in drop:
+            old = st.get(k) or []
+            st[k] = [x for i, x in enumerate(old) if i not in drop[k]]
+            n += len(old) - len(st[k])
+    term = st.get('terminals')
+    if 'terminals' in drop and term:
+        old = term.get('cwds') or []
+        term['cwds'] = [c for i, c in enumerate(old) if i not in drop['terminals']]
+        n += len(old) - len(term['cwds'])
+        if not term['cwds']:
+            st['terminals'] = None
+    tmp = p + '.tmp'
+    json.dump(st, open(tmp, 'w'), ensure_ascii=False, indent=1)
+    os.replace(tmp, p)
+    return n
+
 def _count_tabs(st):
     return (sum(len(w) for w in st.get('chrome', []))
             + sum(len(w) for w in st.get('safari', []))
@@ -1273,6 +1319,25 @@ kbd{font:11px var(--mono);border:1px solid var(--line);border-bottom-width:2px;b
 .modal input:focus,.modal textarea:focus{border-color:rgba(240,184,73,.5)}
 .mrow{display:flex;justify-content:flex-end;gap:10px;margin-top:14px}
 .mrow .ghost{opacity:1}
+.view{appearance:none;border:1px solid var(--line);background:var(--card2);color:#c9cfdf;
+  font:12.5px/1 inherit;padding:8px 14px;border-radius:9px;cursor:pointer}
+.view:hover{border-color:rgba(214,222,255,.25)}
+.modal.wide{width:min(94vw,720px)}
+.items{max-height:58vh;overflow:auto;margin:0 -8px;padding:0 8px}
+.grp{margin:12px 0 4px;display:flex;justify-content:space-between;align-items:baseline;
+  font:600 11px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--gold)}
+.grp button{appearance:none;border:0;background:none;color:var(--dim);font:11px inherit;
+  cursor:pointer;letter-spacing:0;text-transform:none}
+.grp button:hover{color:var(--ink)}
+.wlabel{font:11px var(--mono);color:var(--dim);margin:6px 0 2px}
+.it{display:flex;gap:10px;align-items:flex-start;padding:5px 6px;border-radius:8px;cursor:pointer}
+.it:hover{background:var(--card2)}
+.it input{width:auto;margin-top:4px;accent-color:var(--gold)}
+.it .tx{min-width:0;flex:1}
+.it .t1{font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.it .t2{font:11.5px var(--mono);color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.it.off .t1,.it.off .t2{text-decoration:line-through;opacity:.45}
+.mrow .cnt{margin-right:auto;color:var(--dim);font-size:12.5px;align-self:center}
 .toast{
   position:fixed;left:50%;bottom:34px;transform:translateX(-50%);z-index:30;
   background:#0d0f15;border:1px solid rgba(240,184,73,.45);color:#ffd98f;
@@ -1369,8 +1434,9 @@ async function refresh(){
       '<div class="intent'+(s.intent?'':' none')+'">'+(s.intent?escH(s.intent):'Untitled')+'</div>'+
       (s.note?'<p class="notep">'+escH(s.note)+'</p>':'')+
       '<div class="chips">'+chips.join('')+'</div>'+
-      '<div class="acts"><button class="load">Load</button><button class="ghost">Delete</button></div>';
+      '<div class="acts"><button class="load">Load</button><button class="view">Contents</button><button class="ghost">Delete</button></div>';
     el.querySelector('.load').onclick=()=>doLoad(s,el);
+    el.querySelector('.view').onclick=()=>showContents(s);
     el.querySelector('.ghost').onclick=async e=>{
       e.stopPropagation();
       if(!confirm('Delete this save point?')) return;
@@ -1403,6 +1469,77 @@ function showResult(sm){
   document.body.appendChild(v);
   v.querySelector('#ok').onclick=()=>v.remove();
   v.addEventListener('click',e=>{if(e.target===v)v.remove();});
+}
+const AGENT_HOST={vscode:'VS Code',terminal:'terminal'};
+async function showContents(s){
+  let st=null;
+  try{ st=await (await api('/api/save/'+s.slug)).json(); }catch(e){}
+  if(!st||st.err){ toast('Could not read this save point'); return; }
+  const groups=[];   // {title, rows:[{key, t1, t2, win}]}
+  const BR={chrome:'Chrome / Chromium',safari:'Safari',firefox:'Firefox'};
+  ['chrome','safari','firefox'].forEach(k=>{
+    const rows=[];
+    (st[k]||[]).forEach((w,wi)=>w.forEach((t,ti)=>rows.push({
+      key:{kind:k,w:wi,t:ti}, t1:t.title||t.url, t2:t.url,
+      win:'Window '+(wi+1)+(t.browser?' · '+t.browser:'')+(t.profile?' · '+t.profile:'')})));
+    if(rows.length) groups.push({title:BR[k]+' tabs',rows});
+  });
+  if(st.agents&&st.agents.length) groups.push({title:'AI sessions',rows:st.agents.map((a,i)=>({
+    key:{kind:'agents',i}, t1:a.tool+(a.session?' · '+a.session.slice(0,8):''),
+    t2:a.cwd+' — in '+(AGENT_HOST[a.host]||a.host)}))});
+  if(st.terminals&&st.terminals.cwds&&st.terminals.cwds.length) groups.push({title:'Terminals',
+    rows:st.terminals.cwds.map((c,i)=>({key:{kind:'terminals',i}, t1:c.split(/[\\/]/).filter(Boolean).pop()||c, t2:c}))});
+  if(st.vscode&&st.vscode.length) groups.push({title:'VS Code workspaces',
+    rows:st.vscode.map((f,i)=>({key:{kind:'vscode',i}, t1:f.split(/[\\/]/).filter(Boolean).pop()||f, t2:f}))});
+
+  const v=document.createElement('div'); v.className='veil';
+  v.innerHTML='<div class="modal wide"><h2>'+(s.intent?escH(s.intent):'Untitled')+'</h2>'+
+    '<p>Uncheck anything you don\'t want restored, then save.</p><div class="items"></div>'+
+    '<div class="mrow"><span class="cnt"></span><button class="ghost" id="cc">Cancel</button>'+
+    '<button class="load" id="cs" disabled>Save changes</button></div></div>';
+  const box=v.querySelector('.items'), cnt=v.querySelector('.cnt'), saveB=v.querySelector('#cs');
+  const boxes=[];
+  const update=()=>{
+    const off=boxes.filter(b=>!b.cb.checked).length;
+    cnt.textContent=off?off+' item'+(off>1?'s':'')+' will be removed':'';
+    saveB.disabled=!off;
+    boxes.forEach(b=>b.el.classList.toggle('off',!b.cb.checked));
+  };
+  if(!groups.length) box.innerHTML='<p>This save point is empty.</p>';
+  groups.forEach(g=>{
+    const h=document.createElement('div'); h.className='grp';
+    h.innerHTML='<span>'+escH(g.title)+' · '+g.rows.length+'</span><button>toggle all</button>';
+    box.appendChild(h);
+    const mine=[]; let lastWin=null;
+    g.rows.forEach(r=>{
+      if(r.win&&r.win!==lastWin){
+        lastWin=r.win; const wl=document.createElement('div'); wl.className='wlabel';
+        wl.textContent=r.win; box.appendChild(wl);
+      }
+      const el=document.createElement('label'); el.className='it';
+      el.innerHTML='<input type="checkbox" checked><div class="tx"><div class="t1"></div><div class="t2"></div></div>';
+      el.querySelector('.t1').textContent=r.t1; el.querySelector('.t1').title=r.t1;
+      el.querySelector('.t2').textContent=r.t2; el.querySelector('.t2').title=r.t2;
+      const cb=el.querySelector('input'); cb.onchange=update;
+      const b={cb,el,key:r.key}; boxes.push(b); mine.push(b);
+      box.appendChild(el);
+    });
+    h.querySelector('button').onclick=()=>{
+      const on=!mine.every(b=>b.cb.checked); mine.forEach(b=>b.cb.checked=on); update();
+    };
+  });
+  document.body.appendChild(v);
+  const close=()=>v.remove();
+  v.querySelector('#cc').onclick=close;
+  v.addEventListener('click',e=>{if(e.target===v)close();});
+  saveB.onclick=async()=>{
+    const items=boxes.filter(b=>!b.cb.checked).map(b=>b.key);
+    saveB.disabled=true;
+    let r=null;
+    try{ r=await (await api('/api/remove/'+s.slug,{method:'POST',body:JSON.stringify({items})})).json(); }catch(e){}
+    if(!r||!r.ok){ toast('Could not update the save point'); saveB.disabled=false; return; }
+    close(); toast('Removed '+r.removed+' item'+(r.removed===1?'':'s')); refresh();
+  };
 }
 let toastT=0;
 function toast(m){
@@ -1491,6 +1628,11 @@ def run_ui(port=7799, open_browser=True):
                 self._json(out)
             elif self.path == '/api/projects':
                 self._json(load_projects())
+            elif re.fullmatch(r'/api/save/\d{8}-\d{6}', self.path):
+                p = os.path.join(VAULT, self.path.rsplit('/', 1)[1], 'state.json')
+                if not os.path.isfile(p):
+                    self._json({'err': 'not found'}, 404); return
+                self._json(json.load(open(p)))
             else:
                 self.send_error(404)
 
@@ -1523,6 +1665,12 @@ def run_ui(port=7799, open_browser=True):
                 self._json({'ok': True}); return
             if self.path == '/api/projects':
                 self._json(add_project(body.get('name', ''))); return
+            m = re.fullmatch(r'/api/remove/(\d{8}-\d{6})', self.path)
+            if m:
+                n = remove_items(m.group(1), body.get('items') or [])
+                if n is None:
+                    self._json({'ok': False}, 404); return
+                self._json({'ok': True, 'removed': n}); return
             self.send_error(404)
 
     # already running? just open it (any HTTP answer means alive)
