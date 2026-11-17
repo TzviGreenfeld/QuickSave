@@ -233,22 +233,75 @@ def _code_cli():
             return p
     return None
 
-def _spawn_terminal(cwd, cmd=None):
-    """Open a terminal window at cwd, optionally running cmd. Best effort."""
+# Flag each Linux terminal takes before the command it should run.
+_TERM_EXEC_FLAG = {'gnome-terminal': '--', 'kgx': '--', 'ptyxis': '--',
+                   'wezterm': 'start --', 'kitty': '', 'foot': ''}
+
+def _term_cmd(name):
+    """argv prefix for running a command in terminal `name`."""
+    flag = _TERM_EXEC_FLAG.get(os.path.basename(name), '-e')
+    return [name] + flag.split()
+
+def _linux_terminals():
+    """Candidate terminals, the user's preferred one first: $TERMINAL, then
+    GNOME's default-terminal setting, then common terminals."""
+    prefs = []
+    if os.environ.get('TERMINAL'):
+        prefs.append(os.environ['TERMINAL'])
+    try:
+        r = subprocess.run(['gsettings', 'get', 'org.gnome.desktop.default-applications.terminal',
+                            'exec'], capture_output=True, text=True, timeout=5)
+        g = r.stdout.strip().strip("'\"")
+        if r.returncode == 0 and g:
+            prefs.append(g)
+    except Exception:
+        pass
+    prefs += ['ghostty', 'kitty', 'alacritty', 'wezterm', 'foot', 'gnome-terminal',
+              'konsole', 'xfce4-terminal', 'x-terminal-emulator']
+    seen, out = set(), []
+    for p in prefs:
+        if p not in seen:
+            seen.add(p)
+            out.append(_term_cmd(p))
+    return out
+
+def _ghostty_tab(cwd, inner, group):
+    """Open `inner` in Ghostty: the group's first terminal as a new window,
+    the rest as tabs in it. Returns False if Ghostty IPC is unavailable."""
+    action = '+new-tab' if group else '+new-window'
+    try:
+        r = subprocess.run(['ghostty', action, f'--working-directory={cwd}',
+                            '-e', 'bash', '-lc', inner],
+                           capture_output=True, text=True, timeout=15)
+    except Exception:
+        return False
+    if r.returncode != 0:
+        return False
+    if not group:
+        time.sleep(0.6)                    # let the new window take focus
+    group.append(cwd)
+    return True
+
+def _spawn_terminal(cwd, cmd=None, group=None):
+    """Open a terminal at cwd, optionally running cmd. Best effort.
+    Pass the same `group` list to several calls to open them as tabs of one
+    Ghostty window (Linux, when Ghostty is the preferred terminal)."""
     if IS_MAC:
         full = f'cd {shq(cwd)}' + (f' && {cmd}' if cmd else '')
         osa(f'tell application "Terminal"\nactivate\ndo script "{esc(full)}"\nend tell', timeout=30)
         return True
     if IS_LIN:
-        inner = f'cd {shq(cwd)}' + (f' && {cmd}' if cmd else '') + '; exec bash'
-        for t in (['gnome-terminal', '--'], ['konsole', '-e'],
-                  ['xfce4-terminal', '-e'], ['x-terminal-emulator', '-e']):
-            if shutil.which(t[0]):
-                try:
-                    subprocess.Popen(t + ['bash', '-lc', inner])
-                    return True
-                except Exception:
-                    continue
+        inner = f'cd {shq(cwd)}' + (f' && {cmd}' if cmd else '') + '; exec "${SHELL:-bash}"'
+        terms = [t for t in _linux_terminals() if shutil.which(t[0])]
+        if (group is not None and terms and os.path.basename(terms[0][0]) == 'ghostty'
+                and _ghostty_tab(cwd, inner, group)):
+            return True
+        for t in terms:
+            try:
+                subprocess.Popen(t + ['bash', '-lc', inner])
+                return True
+            except Exception:
+                continue
         return False
     if IS_WIN:
         try:
@@ -949,7 +1002,7 @@ def restore_firefox(wins):
                 webbrowser.open(u); opened += 1
     return opened, skipped
 
-def restore_terminals(term, exclude=None):
+def restore_terminals(term, exclude=None, group=None):
     """Reopen dirs no live shell is in. Returns (opened_dirs, skipped)."""
     if not term or not term.get('cwds'):
         return [], 0
@@ -969,7 +1022,7 @@ def restore_terminals(term, exclude=None):
         osa('tell application "iTerm2"\nactivate\n' + '\n'.join(lines) + '\nend tell', timeout=60)
     else:
         for c in cwds:
-            _spawn_terminal(c)
+            _spawn_terminal(c, group=group)
     return cwds, len(term['cwds']) - len(cwds) + extra
 
 def restore_vscode(folders):
@@ -1049,7 +1102,7 @@ return "ok"''', timeout=30)
     subprocess.run(['pbcopy'], input=old_clip, text=True)
     return 'auto' if ok == 'ok' else 'manual'
 
-def restore_agents(agents):
+def restore_agents(agents, group=None):
     """Resume AI sessions in the host they were captured in.
     Returns (claimed_cwds, detail list of (name, how))."""
     if not agents:
@@ -1075,7 +1128,7 @@ def restore_agents(agents):
             if r == 'manual':
                 detail.append((name, 'vscode-paste')); continue
             # 'noshow' — VS Code never fronted; fall through to a terminal
-        ok = _spawn_terminal(cwd, cmd)
+        ok = _spawn_terminal(cwd, cmd, group=group)
         if a.get('host') == 'vscode':
             detail.append((name, 'terminal-fallback' if ok else 'failed'))
         else:
@@ -1201,11 +1254,12 @@ def do_load(idx=None, interactive=True):
     slug, st = saves[idx - 1]
     print(f'Loading: {label(slug, st)}')
     ncode = restore_vscode(st.get('vscode', []))
-    used, agent_detail = restore_agents(st.get('agents', []))
+    group = []                             # Ghostty: one window, a tab per terminal
+    used, agent_detail = restore_agents(st.get('agents', []), group=group)
     c_open, c_skip = restore_browser('Google Chrome', st.get('chrome', []))
     s_open, s_skip = restore_browser('Safari', st.get('safari', []))
     f_open, f_skip = restore_firefox(st.get('firefox', []))
-    t_open, t_skip = restore_terminals(st.get('terminals'), exclude=used)
+    t_open, t_skip = restore_terminals(st.get('terminals'), exclude=used, group=group)
     summary = {
         'intent': st.get('intent') or '',
         'note': st.get('note') or '',
