@@ -19,7 +19,7 @@ and through their session files otherwise. Firefox is read from its session
 file on every platform. Windows backends read process state through
 PowerShell and the Win32 API and want testing on a real Windows machine.
 """
-import json, os, re, subprocess, sys, datetime, time, shutil, webbrowser
+import json, os, re, subprocess, sys, datetime, time, shutil, tempfile, webbrowser
 from urllib.parse import unquote
 
 IS_MAC = sys.platform == 'darwin'
@@ -267,20 +267,55 @@ def _linux_terminals():
 
 def _ghostty_tab(cwd, inner, group):
     """Open `inner` in Ghostty: the group's first terminal as a new window,
-    the rest as tabs in it. Returns False if Ghostty IPC is unavailable."""
-    action = '+new-tab' if group else '+new-window'
+    the rest as tabs in it. Returns False if Ghostty IPC is unavailable.
+
+    +new-tab adds to the *focused* Ghostty window by default, and focus moves
+    to browsers/VS Code during a restore, so tabs would scatter. Instead the
+    first window reports its $GHOSTTY_SURFACE_ID through a temp file, and every
+    later tab targets it with --surface-id. group[0] holds that id (or None)."""
+    args = ['ghostty']
+    marker = None
+    if group:
+        args.append('+new-tab')
+        if group[0]:
+            args.append(f'--surface-id={group[0]}')
+    else:
+        args.append('+new-window')
+        fd, marker = tempfile.mkstemp(prefix='quicksave-ghostty-')
+        os.close(fd)
+        inner = f'printf %s "$GHOSTTY_SURFACE_ID" > {shq(marker)}; {inner}'
+    args += [f'--working-directory={cwd}', '-e', 'bash', '-lc', inner]
     try:
-        r = subprocess.run(['ghostty', action, f'--working-directory={cwd}',
-                            '-e', 'bash', '-lc', inner],
-                           capture_output=True, text=True, timeout=15)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=15)
     except Exception:
+        r = None
+    if r is None or r.returncode != 0:
+        if marker:
+            os.unlink(marker)
         return False
-    if r.returncode != 0:
-        return False
-    if not group:
-        time.sleep(0.6)                    # let the new window take focus
-    group.append(cwd)
+    if group:
+        return True
+    group.append(_wait_surface_id(marker))
     return True
+
+def _wait_surface_id(marker, timeout=5.0):
+    """Read the surface id the new window's shell writes to `marker`."""
+    sid = None
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            with open(marker) as f:
+                sid = f.read().strip() or None
+        except OSError:
+            pass
+        if sid:
+            break
+        time.sleep(0.1)
+    try:
+        os.unlink(marker)
+    except OSError:
+        pass
+    return sid
 
 def _spawn_terminal(cwd, cmd=None, group=None):
     """Open a terminal at cwd, optionally running cmd. Best effort.
