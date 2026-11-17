@@ -755,12 +755,12 @@ def _claude_session_for(cwd):
 
 def ask_intent():
     if IS_MAC:
-        out = osa('''display dialog "此刻你正要干嘛?一句话。" default answer "" with title "Quicksave" buttons {"取消", "存档"} default button "存档"''', timeout=120)
+        out = osa('''display dialog "What are you working on right now? One line." default answer "" with title "Quicksave" buttons {"Cancel", "Save"} default button "Save"''', timeout=120)
         if not out or 'text returned:' not in out:
             return None
         return out.split('text returned:')[-1].strip()
     try:
-        return input('标题(此刻你正要干嘛): ').strip() or None
+        return input('Title (what are you working on right now): ').strip() or None
     except (EOFError, KeyboardInterrupt):
         return None
 
@@ -768,7 +768,7 @@ def do_save(intent=None, project='', note=''):
     if intent is None:
         intent = ask_intent()
         if intent is None:
-            print('已取消。'); return
+            print('Cancelled.'); return
     ts = datetime.datetime.now()
     slug = ts.strftime('%Y%m%d-%H%M%S')
     d = os.path.join(VAULT, slug)
@@ -792,11 +792,11 @@ def do_save(intent=None, project='', note=''):
              + sum(len(w) for w in state['firefox']))
     nterm = len(state['terminals']['cwds']) if state['terminals'] else 0
     nag = len(state['agents'])
-    print(f'✅ 存档完成 {slug}' + (f'  [{project}]' if project else ''))
+    print(f'✅ Saved {slug}' + (f'  [{project}]' if project else ''))
     print(f'   {intent}')
-    print(f'   浏览器 {ntabs} 标签 · 终端 {nterm} 目录 · VS Code {len(state["vscode"])} 工作区 · AI 会话 {nag}')
+    print(f'   Browser {ntabs} tabs · Terminal {nterm} dirs · VS Code {len(state["vscode"])} workspaces · AI sessions {nag}')
     if not IS_MAC and ntabs == 0:
-        print('   (提示: 本平台通过会话文件采集 Chrome/Edge/Brave/Firefox 标签)')
+        print('   (Tip: on this platform, Chrome/Edge/Brave/Firefox tabs are read from their session files)')
     notify('Quicksave', intent[:40])
     return slug
 
@@ -1025,29 +1025,29 @@ def label(slug, st):
     ntabs = _count_tabs(st)
     nterm = len(st['terminals']['cwds']) if st.get('terminals') else 0
     nag = len(st.get('agents') or [])
-    intent = (st.get('intent') or '(无)')[:24]
+    intent = (st.get('intent') or '(none)')[:24]
     proj = ('[' + st['project'] + '] ') if st.get('project') else ''
-    return f'{t} · {proj}{intent} · {ntabs}标签/{nterm}终端/{nag}AI'
+    return f'{t} · {proj}{intent} · {ntabs} tabs/{nterm} terms/{nag} AI'
 
 def do_list():
     saves = all_saves()
     if not saves:
-        print('还没有存档。用  qs save  建第一个。'); return
+        print('No save points yet. Run  qs save  to create the first one.'); return
     for i, (slug, st) in enumerate(saves, 1):
         print(f'{i:3d}. {label(slug, st)}')
 
-AGENT_WORDS_CN = {'vscode': '已在 VS Code 内置终端自动接上',
-                  'vscode-paste': '已打开 VS Code 工作区,命令已在剪贴板,按 ⌃⇧` 开终端后 ⌘V 回车即可',
-                  'terminal': '已在终端接上',
-                  'terminal-fallback': 'VS Code 没能到前台,改在终端接上',
-                  'already': '本来就开着,没动', 'gone': '项目目录已不存在,跳过',
-                  'failed': '没能自动打开,请手动恢复'}
+AGENT_WORDS = {'vscode': 'resumed in the VS Code integrated terminal',
+                  'vscode-paste': 'opened the VS Code workspace; command is on the clipboard: press ⌃⇧` to open a terminal, then ⌘V and Enter',
+                  'terminal': 'resumed in a terminal',
+                  'terminal-fallback': 'VS Code did not come to the front, resumed in a terminal instead',
+                  'already': 'already running, left alone', 'gone': 'project directory no longer exists, skipped',
+                  'failed': 'could not open automatically, please resume manually'}
 
 def _pick_save(saves):
     items = [label(s, st) for s, st in saves[:20]]
     if IS_MAC:
         lst = ', '.join('"' + esc(x) + '"' for x in items)
-        out = osa(f'choose from list {{{lst}}} with title "Quicksave" with prompt "回到哪个瞬间?" OK button name "读档" cancel button name "算了"', timeout=120)
+        out = osa(f'choose from list {{{lst}}} with title "Quicksave" with prompt "Which save point to restore?" OK button name "Load" cancel button name "Cancel"', timeout=120)
         if not out or out == 'false':
             return None
         try:
@@ -1057,7 +1057,7 @@ def _pick_save(saves):
     for i, x in enumerate(items, 1):
         print(f'{i:3d}. {x}')
     try:
-        n = input('读哪个档(编号): ').strip()
+        n = input('Which save point to load (number): ').strip()
         return int(n) if n.isdigit() and 1 <= int(n) <= len(items) else None
     except (EOFError, KeyboardInterrupt):
         return None
@@ -1065,13 +1065,13 @@ def _pick_save(saves):
 def do_load(idx=None, interactive=True):
     saves = all_saves()
     if not saves:
-        print('没有存档。'); return None
+        print('No save points.'); return None
     if idx is None:
         idx = _pick_save(saves)
         if idx is None:
-            print('已取消。'); return None
+            print('Cancelled.'); return None
     slug, st = saves[idx - 1]
-    print(f'读档: {label(slug, st)}')
+    print(f'Loading: {label(slug, st)}')
     ncode = restore_vscode(st.get('vscode', []))
     used, agent_detail = restore_agents(st.get('agents', []))
     c_open, c_skip = restore_browser('Google Chrome', st.get('chrome', []))
@@ -1086,13 +1086,13 @@ def do_load(idx=None, interactive=True):
         'code': ncode,
         'agents': [{'name': n, 'how': h} for n, h in agent_detail],
     }
-    print(f"   补开标签 {summary['tabs_opened']}(已开着 {summary['tabs_already']} 个没动)"
-          f" · 终端 {len(t_open)} · VS Code {ncode}")
+    print(f"   Reopened {summary['tabs_opened']} tabs ({summary['tabs_already']} already open)"
+          f" · Terminals {len(t_open)} · VS Code {ncode}")
     for a in summary['agents']:
-        print(f"   {a['name']}: {AGENT_WORDS_CN.get(a['how'], a['how'])}")
+        print(f"   {a['name']}: {AGENT_WORDS.get(a['how'], a['how'])}")
     if interactive and summary['intent'] and IS_MAC:
-        osa(f'display dialog "{esc(summary["intent"])}" with title "你当时说" buttons {{"好"}} default button "好"', timeout=120)
-    print('✅ 恢复完成。')
+        osa(f'display dialog "{esc(summary["intent"])}" with title "You were working on" buttons {{"OK"}} default button "OK"', timeout=120)
+    print('✅ Restore complete.')
     return summary
 
 # ---------------- web ui ----------------
@@ -1491,10 +1491,10 @@ def main():
     args = sys.argv[1:]
     if not args:
         if IS_MAC:
-            out = osa('choose from list {"📌 新建存档", "⏪ 读档"} with title "Quicksave" OK button name "选它" cancel button name "关闭"', timeout=120)
-            if out == '📌 新建存档':
+            out = osa('choose from list {"📌 New save point", "⏪ Load save point"} with title "Quicksave" OK button name "Select" cancel button name "Close"', timeout=120)
+            if out == '📌 New save point':
                 do_save()
-            elif out == '⏪ 读档':
+            elif out == '⏪ Load save point':
                 do_load()
         else:
             print(__doc__)
@@ -1521,27 +1521,27 @@ def main():
         print(__doc__)
 
 def do_doctor():
-    print('Quicksave 自检\n')
+    print('Quicksave self-check\n')
     if not IS_MAC:
-        print('  平台:', sys.platform, '(非 macOS,自动输入到 VS Code 仅 macOS 支持)')
+        print('  Platform:', sys.platform, '(not macOS; auto-typing into VS Code is macOS only)')
         return
     app = _own_top_app()
-    print(f'  运行 qs 的宿主 app:  {app}')
+    print(f'  Host app running qs:  {app}')
     autom = _frontmost() is not None
     ax = _ax_ok()
-    print(f'  自动化 (Automation): {"✅ 已授权" if autom else "❌ 未授权"}')
-    print(f'  辅助功能 (Accessibility): {"✅ 已授权" if ax else "❌ 未授权"}')
+    print(f'  Automation: {"✅ granted" if autom else "❌ not granted"}')
+    print(f'  Accessibility: {"✅ granted" if ax else "❌ not granted"}')
     print()
     if ax:
-        print('  AI 会话可以全自动接回 VS Code 内置终端。')
+        print('  AI sessions can resume fully automatically in the VS Code integrated terminal.')
     else:
-        print(f'  要让 AI 会话自动输入到 VS Code,需要给「{app}」开辅助功能权限:')
-        print('  系统设置 → 隐私与安全性 → 辅助功能,把它打开。')
-        print('  在没开之前,读档会打开工作区并把命令拷到剪贴板,你在 VS Code')
-        print('  里按 ⌃⇧` 开终端、⌘V 回车即可,不会掉进普通终端。')
+        print(f'  To let AI sessions auto-type into VS Code, grant Accessibility permission to "{app}":')
+        print('  System Settings → Privacy & Security → Accessibility, and turn it on.')
+        print('  Until then, loading opens the workspace and copies the command to the clipboard;')
+        print('  press ⌃⇧` in VS Code to open a terminal, then ⌘V and Enter.')
         print()
         try:
-            input('  按回车打开「辅助功能」设置面板(Ctrl+C 跳过)… ')
+            input('  Press Enter to open Accessibility settings (Ctrl+C to skip)… ')
             subprocess.run(['open',
                 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'])
         except (EOFError, KeyboardInterrupt):
