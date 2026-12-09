@@ -908,26 +908,52 @@ def _host_of(pid, table):
 
 def capture_agents():
     """Running Claude Code / Codex sessions: tool, cwd, host app, resume id.
-    If the same (tool, cwd) runs in more than one host, prefer the VS Code
-    one — that is the richer restore target."""
+    One entry per session, so several instances in one directory are all
+    kept. Entries are merged only when they would resume the same thing (the
+    same session id, or no id and the same (tool, cwd)); then the VS Code one
+    wins, as the richer restore target."""
     table = _proc_table()
     by_key = {}
     for pid, tool in _agent_pids(table).items():
         cwd = _cwd_of(pid)
         if not cwd:
             continue
-        key = (tool, cwd)
         host = _host_of(pid, table)
+        a = {'tool': tool, 'cwd': cwd, 'host': host}
+        if tool == 'claude':
+            sid = _claude_session_of_pid(pid) or _claude_session_for(cwd)
+            if sid:
+                a['session'] = sid
+        key = a.get('session') or (tool, cwd)
         prev = by_key.get(key)
         if prev and (prev['host'] == 'vscode' or host != 'vscode'):
             continue                       # keep existing unless we found a vscode upgrade
-        a = {'tool': tool, 'cwd': cwd, 'host': host}
-        if tool == 'claude':
-            sid = _claude_session_for(cwd)
-            if sid:
-                a['session'] = sid
         by_key[key] = a
     return list(by_key.values())
+
+def _proc_start(pid):
+    """Start time of pid in clock ticks since boot (Linux only), as Claude
+    Code records it in procStart."""
+    try:
+        with open(f'/proc/{pid}/stat') as f:
+            return f.read().rsplit(')', 1)[1].split()[19]
+    except Exception:
+        return None
+
+def _claude_session_of_pid(pid):
+    """Session id of a running Claude Code process, from the
+    ~/.claude/sessions/<pid>.json file it keeps while it runs. On Linux the
+    recorded start time must match, so a stale file of a reused pid is
+    ignored."""
+    try:
+        d = json.load(open(os.path.expanduser(f'~/.claude/sessions/{pid}.json')))
+    except Exception:
+        return None
+    if str(d.get('pid')) != str(pid):
+        return None
+    if IS_LIN and d.get('procStart') and d['procStart'] != _proc_start(pid):
+        return None
+    return d.get('sessionId')
 
 def _claude_session_for(cwd):
     base = os.path.expanduser('~/.claude/projects/')
@@ -1182,14 +1208,24 @@ def restore_agents(agents, group=None):
     Returns (claimed_cwds, detail list of (name, how))."""
     if not agents:
         return set(), []
-    cur = {(a['tool'], a['cwd']) for a in capture_agents()}
+    # A saved session counts as already open when that session id is
+    # running; without an id, match by (tool, cwd), one live instance each.
+    live = capture_agents()
+    cur_ids = {a['session'] for a in live if a.get('session')}
+    cur_dirs = collections.Counter((a['tool'], a['cwd']) for a in live)
     used, detail = set(), []
     for a in agents:
         cwd = a.get('cwd', '')
         name = f"{a['tool']} @ {cwd.rsplit('/', 1)[-1] or cwd}"
         if not os.path.isdir(cwd):
             detail.append((name, 'gone')); continue
-        if (a['tool'], cwd) in cur:
+        if a.get('session'):
+            running = a['session'] in cur_ids
+        else:
+            running = cur_dirs[(a['tool'], cwd)] > 0
+            if running:
+                cur_dirs[(a['tool'], cwd)] -= 1
+        if running:
             used.add(cwd); detail.append((name, 'already')); continue
         if a['tool'] == 'claude':
             cmd = 'claude --resume ' + a['session'] if a.get('session') else 'claude --continue'
